@@ -1,5 +1,5 @@
 """Run: blender -b --factory-startup -P blender_build.py -- <mode> <workdir> <outdir> <name> [mesh.glb]
-mode: relief | extrude | object"""
+mode: relief | extrude | object | room"""
 import bpy, bmesh, sys, os, math
 import numpy as np
 from mathutils import Vector
@@ -119,6 +119,54 @@ def build_object(mesh_path):
     me.materials.clear(); me.materials.append(m)
     for p in me.polygons: p.use_smooth = True
     return ob
+
+
+# ---------------------------------------------------------------- room mode: depth -> perspective 3D scene
+def build_room():
+    d, W, H = read_gray(f'{work}/depth16.png')
+    b = 6; d = d[b:-b, b:-b]; H2, W2 = d.shape           # drop edge artifacts of the depth net
+    nx = 480; ny = round(nx * H2 / W2)
+    z = resample(d, nx, ny)
+    disp = 0.22 + 0.78 * z; dist = 1.0 / disp             # relative inverse depth -> distance
+    fov = math.radians(72); f = 0.5 / math.tan(fov / 2)   # normalized to image width
+    u = (np.linspace(b, W - b, nx) / W - 0.5)[None, :]
+    v = ((np.linspace(b, H - b, ny) - H / 2) / W)[:, None]
+    verts = np.stack([u / f * dist, dist, v / f * dist], -1).reshape(-1, 3)
+    idx = np.arange(nx * ny).reshape(ny, nx)
+    q = np.stack([idx[:-1, :-1], idx[:-1, 1:], idx[1:, 1:], idx[1:, :-1]], -1).reshape(-1, 4)
+    dd = dist.ravel()[q]; keep = dd.max(1) / dd.min(1) < 1.06   # tear at depth jumps instead of stretching
+    me = bpy.data.meshes.new('room'); me.from_pydata(verts.tolist(), [], q[keep].tolist())
+    uv = me.uv_layers.new(name='UVMap')
+    U, V = np.meshgrid(np.linspace(b / W, 1 - b / W, nx), np.linspace(b / H, 1 - b / H, ny))
+    li = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', li)
+    uv.data.foreach_set('uv', np.stack([U, V], -1).reshape(-1, 2)[li].ravel())
+    ob = bpy.data.objects.new(name, me); sc.collection.objects.link(ob)
+    m = bpy.data.materials.new('room_photo'); m.use_nodes = True; nt = m.node_tree
+    bs = nt.nodes['Principled BSDF']; tex = nt.nodes.new('ShaderNodeTexImage'); tex.image = load_img(f'{work}/color.png')
+    tex.extension = 'EXTEND'
+    bs.inputs['Base Color'].default_value = (0, 0, 0, 1)
+    nt.links.new(tex.outputs['Color'], bs.inputs['Emission Color']); bs.inputs['Emission Strength'].default_value = 1.0
+    me.materials.append(m)
+    cam_d = bpy.data.cameras.new('cam'); cam_d.sensor_fit = 'HORIZONTAL'; cam_d.angle = math.radians(80)
+    cam = bpy.data.objects.new('cam', cam_d); sc.collection.objects.link(cam); sc.camera = cam
+    w = bpy.data.worlds.new('w'); w.use_nodes = True; sc.world = w
+    w.node_tree.nodes['Background'].inputs['Color'].default_value = (0.02, 0.02, 0.02, 1)
+    r = sc.render; r.engine = 'CYCLES'; sc.cycles.device = 'CPU'; sc.cycles.samples = 16
+    sc.cycles.use_denoising = False; r.resolution_x = 1600; r.resolution_y = round(1600 * H / W)
+    sc.view_settings.view_transform = 'Standard'
+    # novel viewpoints: step back + sideways, aim at scene center (shows the depth)
+    tgt = Vector((0, 1.6, 0))
+    for i, (x, y, zc) in enumerate([(-0.55, -0.6, 0.25), (0.55, -0.6, -0.1)]):
+        cam.location = (x, y, zc); cam.rotation_euler = (tgt - cam.location).to_track_quat('-Z', 'Y').to_euler()
+        r.filepath = os.path.abspath(f'{out}/{name}_view{i + 1}.png'); bpy.ops.render.render(write_still=True)
+    cam.location = (0, 0, 0); cam.rotation_euler = (math.radians(90), 0, 0)
+    bpy.ops.object.select_all(action='DESELECT'); ob.select_set(True); bpy.context.view_layer.objects.active = ob
+    bpy.ops.export_scene.gltf(filepath=os.path.abspath(f'{out}/{name}.glb'), use_selection=True)
+    bpy.ops.file.pack_all(); bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(f'{out}/{name}.blend'))
+    print('BUILD OK room', out); sys.exit(0)
+
+if mode == 'room':
+    build_room()
 
 # ---------------------------------------------------------------- scene
 ob = {'relief': build_relief, 'extrude': build_extrude}.get(mode, lambda: build_object(argv[4]))()
